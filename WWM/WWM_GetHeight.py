@@ -1,37 +1,36 @@
-import os
-from math import floor
-from osgeo import gdal, ogr
-import struct
+"""Sample native raster elevations without integer conversion or CRS assumptions."""
 
-def getHeight(pnt1path, dtmpath):
-    src_ds = gdal.Open(dtmpath)
-    gt_forward = src_ds.GetGeoTransform()
-    gt_reverse = gdal.InvGeoTransform(gt_forward)
-    rb = src_ds.GetRasterBand(1)
+import math
 
-    ds = ogr.Open(pnt1path)
-    lyr = ds.GetLayer()
-    for feat in lyr:
-        geom = feat.GetGeometryRef()
-        mx, my = geom.GetX(), geom.GetY()  # coord in map units
+from osgeo import gdal, osr
 
-        # Convert from map to pixel coordinates.
-        px, py = gdal.ApplyGeoTransform(gt_reverse, mx, my)
-        px = floor(px)  # x pixel
-        py = floor(py)  # y pixel
-
-        structval = rb.ReadRaster(px, py, 1, 1, buf_type=gdal.GDT_UInt16)  # Assumes 16 bit int aka 'short' suitabke a only integer grid
-        intval = struct.unpack('h', structval)  # use the 'short' format code (2 bytes) not int (4 bytes)
-
-       # print(intval[0])  # intval is a tuple, length=1 as we only asked for 1 pixel value
-
-    return intval[0]
-
-def getHeights(p1,p2,DTM):
-    p1dtm = getHeight(p1, DTM)
-    p2dtm = getHeight(p2, DTM)
-    return p1dtm, p2dtm
+from WWM_GIS import read_geometry, transform_geometry
 
 
+def getHeight(pnt1path: str, dtmpath: str) -> float:
+    """Sample exactly one point, rejecting missing or out-of-extent terrain."""
+    point, source = read_geometry(pnt1path)
+    if point.GetGeometryName() != "POINT":
+        raise ValueError("Elevation sampling requires exactly one point")
+    raster = gdal.Open(str(dtmpath))
+    if raster is None:
+        raise FileNotFoundError(dtmpath)
+    target = osr.SpatialReference()
+    target.ImportFromWkt(raster.GetProjection())
+    point = transform_geometry(point, source, target)
+    x, y = gdal.ApplyGeoTransform(
+        gdal.InvGeoTransform(raster.GetGeoTransform()), point.GetX(), point.GetY()
+    )
+    x, y = math.floor(x), math.floor(y)
+    if not (0 <= x < raster.RasterXSize and 0 <= y < raster.RasterYSize):
+        raise ValueError(f"Elevation point outside DTM: {pnt1path}")
+    band = raster.GetRasterBand(1)
+    value = float(band.ReadAsArray(x, y, 1, 1)[0, 0])
+    if not math.isfinite(value) or value == band.GetNoDataValue():
+        raise ValueError(f"Missing DTM elevation at {pnt1path}")
+    return value
 
 
+def getHeights(p1: str, p2: str, DTM: str) -> tuple[float, float]:
+    """Return the two point elevations in native terrain units (metres)."""
+    return getHeight(p1, DTM), getHeight(p2, DTM)

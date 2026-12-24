@@ -1,185 +1,192 @@
+"""Write complete TUFLOW input files with explicit rainfall and inflow timelines."""
 
-import sys
-import os.path
-import numpy
+import csv
+import logging
+import math
+import os
+from pathlib import Path
 
-
-def writeControlFiles(d_is_us_catchment_boolean, wDir, UH_timestep_series, UH_total_fraction_series, Total_rain, bbox, rasterNames, inflow_BC_fn = None, discharge_hydrograph = None):
-    # inputs
-    bcinflow = inflow_BC_fn
-
-    rainfallValues = numpy.array(UH_total_fraction_series) * Total_rain
-    rainfallTime = UH_timestep_series
-    inflowValues = discharge_hydrograph
-    inflowTime = UH_timestep_series
-
-    minX = bbox[0]
-    maxX = bbox[1]
-    minY = bbox[2]
-    maxY = bbox[3]
-
-    hasInflow = d_is_us_catchment_boolean
+import numpy as np
 
 
-    #setup model folders
-    bcDir = os.path.join(wDir,"Model", "bc")
-    runsDir = os.path.join(wDir, "Model", "runs")
-    mDir = os.path.join(wDir, "Model", "model")
-
-    # Check whether the specified path exists or not
-    if not os.path.exists(bcDir):
-        # Create a new directory because it does not exist
-        os.makedirs(bcDir)
-    if not os.path.exists(runsDir):
-        # Create a new directory because it does not exist
-        os.makedirs(runsDir)
-    if not os.path.exists(mDir):
-        # Create a new directory because it does not exist
-        os.makedirs(mDir)
+GLOBCOVER_ROUGHNESS = {
+    1: 0.05, 11: 0.03, 14: 0.06, 20: 0.06, 30: 0.05, 40: 0.06,
+    50: 0.1, 60: 0.08, 70: 0.1, 90: 0.08, 100: 0.08, 110: 0.1,
+    120: 0.05, 130: 0.06, 140: 0.045, 150: 0.04, 160: 0.06,
+    170: 0.03, 180: 0.05, 190: 0.50, 200: 0.03, 210: 0.03,
+    220: 0.03, 230: 0.04,
+}
 
 
-
-    #rasterNames - both include file ext.
-    # 0 = dtm
-    # 1 = landuse
-
-    # bc files
-    file = open(os.path.join(bcDir, "bc_dbase.csv"), "w")
-    file.write("Name,Source,Column1_or_Time,Column2_or_Value_or_ID,TimeAdd,ValueMult,ValueAdd,IMultF,IAddF,ITimeAddF\n")
-    if hasInflow:
-        file.write("Qin,bc.csv,Time,Flow\n")
-    file.write("Qout,,,\n")
-    file.write("rainfall,rainfall.csv,Time,rainfall\n")
-    file.close()
-
-    file = open(os.path.join(bcDir, "rainfall.csv"), "w")
-    file.write("Time,rainfall\n")
-    count = 0
-    lastRainfallTime = 0
-    for t in rainfallValues:
-        if count == 0:
-            file.write(str(rainfallTime[count]) + ", " + str(0) + "\n")
-        else:
-            file.write(str(rainfallTime[count]) + ", " + str(rainfallValues[count]) + "\n")
-        lastRainfallTime = rainfallTime[count]
-        count = count + 1
-    file.close()
-
-    lastInflowTime = 0
-    if hasInflow:  #
-        ts = inflowTime[1]
-        file = open(os.path.join(bcDir, "bc.csv"), "w")
-        file.write("Time,Flow\n")
-        count = 0
-        lastInflowTime = 0
-        for t in inflowValues:
-            file.write(str(ts * count) + ", " + str(inflowValues[count]) + "\n")
-            lastInflowTime = (ts * count)
-            count = count + 1
-        file.close()
-
-    # get last time values
-    lastTime = max(lastRainfallTime, lastInflowTime)
-
-    # create tcf
-    file = open(os.path.join(runsDir, "model.tcf"), "w")
-
-    file.write(r"SHP Projection == ..\model\shp\2d_bc_code.prj" + "\n")
-    file.write("GIS Projection Check == WARNING\n")
-    file.write("Start Time == 0 ! simulation start time (hours)\n")
-    file.write("End Time == " + str(lastTime) + "   ! simulation end time (hours)\n")
-    file.write("Timestep == 8   ! timestep (seconds)\n")
-
-    file.write(r"Geometry Control File == ..\model\model.tgc ! reference to the geometry control file for this simulation" + "\n")
-    file.write(r"BC Control File == ..\model\model.tbc ! reference to the boundary control file for this simulation" + "\n")
-    file.write(
-        r"BC Database == ..\bc\bc_dbase.csv ! database that relates the names of boundary conditions within MapInfo tables" + "\n")
-
-    file.write(
-        r"Read Materials File == ..\model\model.tmf ! looks for the file relating the materials values in the MapInfo file to a roughness coefficient" + "\n")
-
-    file.write("Map Output Data Types == d v h \n")
-    file.write("Map Output Format == XMDF ASC \n")
-    file.write("Store Maximums and Minimums == ON MAXIMUMS ONLY \n")
-    file.write("Start Map Output == 0! start map output time (hours)\n")
-    file.write("Map Output Interval == 300  ! frequency the map output data is written to file (seconds)\n")
-    file.write("ASC Map Output Interval == 0 \n")
-    file.write("Map Cutoff Depth ==  0.03 \n")
-    file.write("CSV Time == Hours\n")
-    file.write("Output Folder == results" + chr(92) + "2d \n")
-    file.write("!Write Check Files == checks" + chr(92) + "2d \n")
-    file.write("Log Folder == Log\n")
-    file.close()
-
-    # create tgc
-    cellSize = 30
-
-    file = open(os.path.join(mDir, "model.tgc"), "w")
-    # bottom left corner of catchment
-    file.write("Origin == " + str(minX) + ", " + str(
-        minY) + "\n")  # file.write("Origin == " + str(math.floor(minX)) + ", " + str(math.floor(minY)) + "\n")
-    file.write(
-        "Grid Size (X,Y) == " + str((maxX - minX) + 10) + "," + str((maxY - minY) + 10) + "! grid dimensions in meters\n")
-    file.write("Cell Size == " + str(cellSize) + " ! cell size in meters\n")
-
-    file.write("Set Code == 0 \n")
-    file.write(r"Read GIS Code == shp\2d_bc_code.shp" + "\n")
-    file.write("Set Zpt == 0\n")
-    file.write("Read Grid Zpts == " + rasterNames[0] + " ! read in the base zpts that have been defined by the DTM\n")
-    file.write("Set Mat == 1 \n")
-    file.write("Read GRID Mat == " + rasterNames[1] + "\n")
-    file.close()
-
-    # create tbc
-    file = open(os.path.join(mDir, "model.tbc"), "w")
-    file.write(r"Read GIS BC == shp\2d_edge_bc.shp" + "\n")
-
-    file.write("Global Rainfall BC == rainfall\n")
-    if hasInflow:  # len(arcpy.GetParameterAsText(0)) > 0:
-        file.write(r"Read GIS BC == shp\2d_bc_inflow.shp" + "\n")
-    file.close()
-
-    # create tmf - GlobCover 2009
-    file = open(os.path.join(mDir, "model.tmf"), "w")
-    file.write(" 1, 0.05\n")
-    file.write(" 11,0.03!Post-flooding or irrigated croplands (or aquatic)\n")
-    file.write(" 14,0.06!Rainfed croplands\n")
-    file.write(" 20,0.06!Mosaic cropland (50-70%) / vegetation (grassland/shrubland/forest) (20-50%)\n")
-    file.write(" 30,0.05!Mosaic vegetation (grassland/shrubland/forest) (50-70%) / cropland (20-50%) \n")
-    file.write(" 40,0.06!Closed to open (>15%) broadleaved evergreen or semi-deciduous forest (>5m)\n")
-    file.write(" 50,0.1!Closed (>40%) broadleaved deciduous forest (>5m)\n")
-    file.write(" 60,0.08!Open (15-40%) broadleaved deciduous forest/woodland (>5m)\n")
-    file.write(" 70,0.1!Closed (>40%) needleleaved evergreen forest (>5m)\n")
-    file.write(" 90,0.08!Open (15-40%) needleleaved deciduous or evergreen forest (>5m)\n")
-    file.write(" 100,0.08!Closed to open (>15%) mixed broadleaved and needleleaved forest (>5m)\n")
-    file.write(" 110,0.1!Mosaic forest or shrubland (50-70%) / grassland (20-50%)\n")
-    file.write(" 120,0.05!Mosaic grassland (50-70%) / forest or shrubland (20-50%) \n")
-    file.write(" 130,0.06!Closed to open (>15%) (broadleaved or needleleaved, evergreen or deciduous) shrubland (<5m)\n")
-    file.write(" 140,0.045!Closed to open (>15%) herbaceous vegetation (grassland, savannas or lichens/mosses)\n")
-    file.write(" 150,0.04!Sparse (<15%) vegetation\n")
-    file.write(
-        " 160,0.06!Closed to open (>15%) broadleaved forest regularly flooded (semi-permanently or temporarily) - Fresh or brackish water\n")
-    file.write(" 170,0.03!Closed (>40%) broadleaved forest or shrubland permanently flooded - Saline or brackish water\n")
-    file.write(
-        " 180,0.05!Closed to open (>15%) grassland or woody vegetation on regularly flooded or waterlogged soil - Fresh, brackish or saline water\n")
-    file.write(" 190,0.50!Artificial surfaces and associated areas (Urban areas >50%)\n")
-    file.write(" 200,0.03!Bare areas\n")
-    file.write(" 210,0.03!Water bodies\n")
-    file.write(" 220,0.03!Permanent snow and ice\n")
-    file.write(" 230,0.04!No data (burnt areas, clouds,…)\n")
-    file.close()
+def _validate_series(times, values, label: str) -> tuple[np.ndarray, np.ndarray]:
+    times, values = np.asarray(times, dtype=float), np.asarray(values, dtype=float)
+    if times.ndim != 1 or values.ndim != 1 or len(times) != len(values) or len(times) < 2:
+        raise ValueError(f"{label} needs equal one-dimensional time/value arrays with at least two samples")
+    if not np.all(np.isfinite(times)) or not np.all(np.isfinite(values)) or np.any(values < 0):
+        raise ValueError(f"{label} must contain finite times and nonnegative values")
+    if times[0] != 0 or np.any(np.diff(times) <= 0):
+        raise ValueError(f"{label} times must start at zero and increase strictly")
+    return times, values
 
 
-    # Now write a run file to easyly launch the model
-    SP = os.path.dirname(os.path.realpath(sys.argv[0]))
-    file = open(os.path.join(wDir, "Model", "model.bat"), "w")
-    file.write(chr(34) + SP + chr(92) + "\Scripts\Tuflow" + chr(92) + "TUFLOW_iDP_w64.exe" + chr(34) + " -b " + chr(
-        34) + runsDir + chr(92) + "model.tcf" + chr(34) + "\n")
-    file.write("" + "\n")
-    file.close()
+def _write_csv(path: Path, header: list, rows) -> None:
+    with path.open("w", newline="", encoding="utf-8") as file:
+        writer = csv.writer(file)
+        writer.writerow(header)
+        writer.writerows(rows)
 
 
+def _grid_dimensions(bbox, cell_size_m: float, max_cells: int | None) -> tuple[float, int, int]:
+    """Cover the full padded extent, coarsening in 10 m steps when capped."""
+    cell_size_m = float(cell_size_m)
+    if not math.isfinite(cell_size_m) or cell_size_m <= 0:
+        raise ValueError("Cell size must be finite and positive")
+    if max_cells is not None and (type(max_cells) is not int or max_cells < 1):
+        raise ValueError("Maximum cell count must be a positive integer or None")
+    min_x, max_x, min_y, max_y = map(float, bbox)
+    width, height = max_x - min_x, max_y - min_y
+    if not all(math.isfinite(value) for value in (min_x, max_x, min_y, max_y, width, height)) or min(width, height) <= 0:
+        raise ValueError("Grid bounds must be finite with positive width and height")
+    width, height = width + 10, height + 10
+
+    def dimensions(size: float) -> tuple[int, int]:
+        return math.ceil(width / size), math.ceil(height / size)
+
+    columns, rows = dimensions(cell_size_m)
+    if max_cells is not None and columns * rows > max_cells:
+        lower = math.ceil(cell_size_m / 10)
+        upper = max(lower, math.ceil(max(width, height) / 10))
+        while lower < upper:
+            middle = (lower + upper) // 2
+            x_count, y_count = dimensions(middle * 10)
+            if x_count * y_count <= max_cells:
+                upper = middle
+            else:
+                lower = middle + 1
+        selected = float(lower * 10)
+        logging.info("Coarsening hydraulic cells from %g m to %g m to meet the %s-cell cap", cell_size_m, selected, max_cells)
+        cell_size_m = selected
+        columns, rows = dimensions(cell_size_m)
+    return cell_size_m, columns, rows
 
 
+def writeControlFiles(
+    d_is_us_catchment_boolean, wDir, UH_timestep_series, UH_total_fraction_series,
+    Total_rain, bbox, rasterNames, inflow_BC_fn=None, discharge_hydrograph=None,
+    *, inflow_timestep_series=None, recession_hrs=12, tuflow_executable=None,
+    cell_size_m: float = 30, max_cells: int | None = None, demo_model: bool = False,
+) -> dict:
+    """Write interval rainfall depths (mm), discharge (m3/s), and control files.
 
-
+    :param inflow_timestep_series: Complete inflow times in hours, including its tail.
+    :param recession_hrs: Additional dry drainage time after all input series finish.
+    :param max_cells: Cap on all rectangular grid cells, including inactive cells.
+    :param demo_model: Enable TUFLOW demo mode, a 20,000-cell cap and 10-minute run.
+    """
+    if not isinstance(demo_model, bool):
+        raise ValueError("Demo model must be a boolean")
+    # Validate a supplied cap before applying the stricter demo-mode maximum.
+    cell_size, columns, rows = _grid_dimensions(bbox, cell_size_m, max_cells)
+    if demo_model:
+        max_cells = min(max_cells, 20000) if max_cells is not None else 20000
+        cell_size, columns, rows = _grid_dimensions(bbox, cell_size, max_cells)
+    total = float(Total_rain)
+    recession = float(recession_hrs)
+    if not math.isfinite(total) or total < 0 or not math.isfinite(recession) or recession < 0:
+        raise ValueError("Rainfall and recession duration must be finite and nonnegative")
+    rain_times, rain = _validate_series(
+        UH_timestep_series, np.asarray(UH_total_fraction_series) * total, "Rainfall"
+    )
+    if rain[0] != 0:
+        raise ValueError("Rainfall at time zero must be zero; depths apply to preceding intervals")
+    flow_times = flow = None
+    has_inflow = bool(d_is_us_catchment_boolean)
+    if has_inflow:
+        if not inflow_BC_fn or discharge_hydrograph is None:
+            raise ValueError("Upstream models need an inflow boundary and discharge series")
+        if inflow_timestep_series is None:
+            intervals = np.diff(rain_times)
+            if not np.allclose(intervals, intervals[0]):
+                raise ValueError("Nonuniform rainfall times require explicit inflow timestamps")
+            inflow_timestep_series = np.arange(len(discharge_hydrograph)) * intervals[0]
+        flow_times, flow = _validate_series(inflow_timestep_series, discharge_hydrograph, "Inflow")
+        if flow[0] != 0 or flow[-1] != 0:
+            raise ValueError("Direct-runoff hydrographs must include their zero start and full zero-ending tail")
+    end_time = max(float(rain_times[-1]), float(flow_times[-1]) if has_inflow else 0) + recession
+    simulation_end_time = min(end_time, 1 / 6) if demo_model else end_time
+    if simulation_end_time < end_time:
+        logging.warning("Demo mode runs only the first 10 minutes; full storm boundary files are retained")
+    bc = Path(wDir).joinpath("Model", "bc")
+    runs = Path(wDir).joinpath("Model", "runs")
+    model = Path(wDir).joinpath("Model", "model")
+    for directory in (bc, runs, model):
+        directory.mkdir(parents=True, exist_ok=True)
+    database = [["rainfall", "rainfall.csv", "Time", "rainfall"]]
+    if has_inflow:
+        database.append(["Qin", "bc.csv", "Time", "Flow"])
+    _write_csv(
+        bc.joinpath("bc_dbase.csv"),
+        ["Name", "Source", "Column1_or_Time", "Column2_or_Value_or_ID", "TimeAdd", "ValueMult", "ValueAdd", "IMultF", "IAddF", "ITimeAddF"],
+        database,
+    )
+    rain_rows = list(zip(rain_times, rain))
+    if end_time > rain_times[-1]:
+        rain_rows.append((end_time, 0))
+    _write_csv(bc.joinpath("rainfall.csv"), ["Time", "rainfall"], rain_rows)
+    if has_inflow:
+        flow_rows = list(zip(flow_times, flow))
+        if end_time > flow_times[-1]:
+            flow_rows.append((end_time, 0))
+        _write_csv(bc.joinpath("bc.csv"), ["Time", "Flow"], flow_rows)
+    tcf = [
+        r"SHP Projection == ..\model\shp\2D_BC_code.prj",
+        "GIS Projection Check == ERROR", "Start Time == 0",
+        f"End Time == {simulation_end_time}", "Timestep == 8",
+        "Cell Wet/Dry Depth == 0.0002",
+        r"Geometry Control File == ..\model\model.tgc",
+        r"BC Database == ..\bc\bc_dbase.csv",
+        r"BC Control File == ..\model\model.tbc",
+        r"Read Materials File == ..\model\model.tmf",
+        "Map Output Data Types == d v h", "Map Output Format == XMDF ASC",
+        "Store Maximums and Minimums == ON MAXIMUMS ONLY", "Start Map Output == 0",
+        "Map Output Interval == 300", "ASC Map Output Interval == 0",
+        "Map Cutoff Depth == 0.03", "CSV Time == Hours",
+        r"Output Folder == results\2d", "Log Folder == Log",
+    ]
+    if demo_model:
+        tcf[:0] = ["Demo Model == ON", "! 10-minute demo test only; full storm boundary files are retained."]
+    runs.joinpath("model.tcf").write_text("\n".join(tcf) + "\n", encoding="utf-8")
+    min_x, max_x, min_y, max_y = bbox
+    width, height = columns * cell_size, rows * cell_size
+    tgc = [
+        f"Origin == {min_x}, {min_y}", f"Grid Size (X,Y) == {width}, {height}",
+        f"Cell Size == {cell_size}", "Set Code == 0",
+        r"Read GIS Code == shp\2D_BC_code.shp", "Set Zpt == 0",
+        f"Read Grid Zpts == {os.path.relpath(rasterNames[0], model)}", "Set Mat == 1",
+        f"Read GRID Mat == {os.path.relpath(rasterNames[1], model)}",
+    ]
+    model.joinpath("model.tgc").write_text("\n".join(tgc) + "\n", encoding="utf-8")
+    tbc = [r"Read GIS BC == shp\2D_Edge_BC.shp", "Global Rainfall BC == rainfall"]
+    if has_inflow:
+        tbc.append("Read GIS BC == shp\\" + Path(inflow_BC_fn).name)
+    model.joinpath("model.tbc").write_text("\n".join(tbc) + "\n", encoding="utf-8")
+    model.joinpath("model.tmf").write_text(
+        "".join(f"{material},{roughness}\n" for material, roughness in GLOBCOVER_ROUGHNESS.items()),
+        encoding="utf-8",
+    )
+    executable = str(tuflow_executable or Path(__file__).parent.joinpath("Scripts", "Tuflow", "TUFLOW_iDP_w64.exe"))
+    batch = (
+        "@echo off\nsetlocal\n"
+        f'if not exist "{executable}" (\n'
+        '  echo TUFLOW executable not found. Regenerate with --tuflow-exe.\n'
+        "  exit /b 1\n)\n"
+        f'cd /d "{runs}"\n"{executable}" -b "model.tcf"\n'
+        "exit /b %errorlevel%\n"
+    )
+    Path(wDir).joinpath("Model", "model.bat").write_text(batch, encoding="utf-8")
+    return {
+        "cell_size_m": cell_size, "grid_columns": columns, "grid_rows": rows,
+        "grid_cell_count": columns * rows, "max_cells": max_cells,
+        "demo_model": demo_model, "simulation_end_time_hrs": simulation_end_time,
+        "full_simulation_end_time_hrs": end_time,
+    }
