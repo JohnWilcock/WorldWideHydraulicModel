@@ -1,127 +1,95 @@
-import glob
+"""Extract annual maximum rainfall from correctly aligned polygon masks."""
 
-from osgeo import gdal, ogr, osr
-from osgeo.gdalconst import *
+import logging
+import math
+from pathlib import Path
+
 import numpy as np
-import numpy
-import sys
-gdal.PushErrorHandler('CPLQuietErrorHandler')
+from osgeo import gdal, ogr, osr
+
+from WWM_GIS import layer_reference, open_vector, transform_geometry
 
 
-def zonal_stats(feat, input_zone_polygon, input_value_raster):
-
-    # Open data
-    raster = gdal.Open(input_value_raster)
-    shp = ogr.Open(input_zone_polygon)
-    lyr = shp.GetLayer()
-
-    # Get raster georeference info
+def _zonal_max(geometry, source_reference, raster) -> float:
+    target = osr.SpatialReference()
+    target.ImportFromWkt(raster.GetProjection())
+    geometry = transform_geometry(geometry, source_reference, target)
+    if geometry.GetGeometryName() not in ("POLYGON", "MULTIPOLYGON"):
+        raise ValueError("Rainfall zones must be polygons")
+    xmin, xmax, ymin, ymax = geometry.GetEnvelope()
     transform = raster.GetGeoTransform()
-    xOrigin = transform[0]
-    yOrigin = transform[3]
-    pixelWidth = transform[1]
-    pixelHeight = transform[5]
-
-    # Reproject vector geometry to same projection as raster
-    sourceSR = lyr.GetSpatialRef()
-    targetSR = osr.SpatialReference()
-    targetSR.ImportFromWkt(raster.GetProjectionRef())
-    coordTrans = osr.CoordinateTransformation(sourceSR,targetSR)
-    feat = lyr.GetNextFeature()
-    geom = feat.GetGeometryRef()
-    geom.Transform(coordTrans)
-
-    # Get extent of feat
-    geom = feat.GetGeometryRef()
-    if (geom.GetGeometryName() == 'MULTIPOLYGON'):
-        count = 0
-        pointsX = []; pointsY = []
-        for polygon in geom:
-            geomInner = geom.GetGeometryRef(count)
-            ring = geomInner.GetGeometryRef(0)
-            numpoints = ring.GetPointCount()
-            for p in range(numpoints):
-                    lon, lat, z = ring.GetPoint(p)
-                    pointsX.append(lon)
-                    pointsY.append(lat)
-            count += 1
-    elif (geom.GetGeometryName() == 'POLYGON'):
-        ring = geom.GetGeometryRef(0)
-        numpoints = ring.GetPointCount()
-        pointsX = []; pointsY = []
-        for p in range(numpoints):
-                lon, lat, z = ring.GetPoint(p)
-                pointsX.append(lon)
-                pointsY.append(lat)
-
-    else:
-        sys.exit("ERROR: Geometry needs to be either Polygon or Multipolygon")
-
-    ymin = min(pointsX)
-    ymax = max(pointsX)
-    xmin = min(pointsY)
-    xmax = max(pointsY)
-
-    # Specify offset and rows and columns to read.  Needs to account for other hemispherss
-    xoff = abs(int((xmin - xOrigin)/pixelWidth))
-    yoff = abs(int((yOrigin - ymax)/pixelWidth))
-    xcount = int((xmax - xmin)/pixelWidth)+1
-    ycount = int((ymax - ymin)/pixelWidth)+1
-
-    # Create memory target raster
-    target_ds = gdal.GetDriverByName('MEM').Create('', xcount, ycount, 1, gdal.GDT_Byte)
-    #target_ds = gdal.GetDriverByName('GTiff').Create(r'C:\Temp\W\out\test.tif', xcount, ycount, 1, gdal.GDT_Byte)
-    target_ds.SetGeoTransform((
-        xmin, pixelWidth, 0,
-        ymax, 0, pixelHeight,
-    ))
-
-    # Create for target raster the same projection as for the value raster
-    raster_srs = osr.SpatialReference()
-    raster_srs.ImportFromWkt(raster.GetProjectionRef())
-    target_ds.SetProjection(raster_srs.ExportToWkt())
-
-    # Rasterize zone polygon to raster
-    gdal.RasterizeLayer(target_ds, [1], lyr, burn_values=[1])
-
-    # Read raster as arrays
-    banddataraster = raster.GetRasterBand(1)
-    dataraster = banddataraster.ReadAsArray(xoff, yoff, xcount, ycount).astype(float)
-
-    bandmask = target_ds.GetRasterBand(1)
-    datamask = bandmask.ReadAsArray(0, 0, xcount, ycount).astype(float)
-
-    # Mask zone of raster
-    zoneraster = numpy.ma.masked_array(dataraster,  datamask)
-
-    # Calculate statistics of zonal raster
-    return zoneraster.max() #numpy.average(zoneraster),numpy.mean(zoneraster),numpy.median(zoneraster),numpy.std(zoneraster),numpy.var(zoneraster)
+    inverse = gdal.InvGeoTransform(transform)
+    corners = [
+        gdal.ApplyGeoTransform(inverse, x, y)
+        for x in (xmin, xmax) for y in (ymin, ymax)
+    ]
+    xoff = math.floor(min(x for x, _ in corners))
+    yoff = math.floor(min(y for _, y in corners))
+    xend = math.ceil(max(x for x, _ in corners))
+    yend = math.ceil(max(y for _, y in corners))
+    if xoff < 0 or yoff < 0 or xend > raster.RasterXSize or yend > raster.RasterYSize:
+        raise ValueError("Rainfall zone extends outside the supplied AMAX raster")
+    width, height = xend - xoff, yend - yoff
+    mask = gdal.GetDriverByName("MEM").Create("", width, height, 1, gdal.GDT_Byte)
+    origin = gdal.ApplyGeoTransform(transform, xoff, yoff)
+    mask.SetGeoTransform((origin[0], transform[1], transform[2], origin[1], transform[4], transform[5]))
+    mask.SetProjection(raster.GetProjection())
+    memory = ogr.GetDriverByName("Memory").CreateDataSource("")
+    layer = memory.CreateLayer("zone", target, geom_type=ogr.wkbMultiPolygon)
+    feature = ogr.Feature(layer.GetLayerDefn())
+    feature.SetGeometry(geometry)
+    layer.CreateFeature(feature)
+    # Coarse rainfall cells intersecting even a small catchment must contribute.
+    gdal.RasterizeLayer(mask, [1], layer, burn_values=[1], options=["ALL_TOUCHED=TRUE"])
+    band = raster.GetRasterBand(1)
+    values = band.ReadAsArray(xoff, yoff, width, height)
+    inside = mask.ReadAsArray().astype(bool)
+    valid = np.isfinite(values)
+    nodata = band.GetNoDataValue()
+    if nodata is not None:
+        valid &= values != nodata
+    if np.any(inside & ~valid):
+        raise ValueError("Missing AMAX values inside the rainfall zone")
+    if not np.any(inside):
+        raise ValueError("Rainfall zone contains no raster samples")
+    return float(values[inside].max())
 
 
-def loop_zonal_stats(input_zone_polygon, input_value_raster):
+def zonal_stats(feat, input_zone_polygon: str, input_value_raster: str) -> float:
+    """Return the maximum for the supplied feature, excluding raster NoData."""
+    zones = open_vector(input_zone_polygon)
+    raster = gdal.Open(str(input_value_raster))
+    if raster is None:
+        raise FileNotFoundError(input_value_raster)
+    return _zonal_max(feat.GetGeometryRef(), layer_reference(zones.GetLayer()), raster)
 
-    shp = ogr.Open(input_zone_polygon)
-    lyr = shp.GetLayer()
-    featList = range(lyr.GetFeatureCount())
-    statDict = {}
 
-    for FID in featList:
-        feat = lyr.GetFeature(FID)
-        maxValue = zonal_stats(feat, input_zone_polygon, input_value_raster)
-        statDict[FID] = maxValue
-    return statDict
+def loop_zonal_stats(input_zone_polygon: str, input_value_raster: str) -> dict:
+    """Return per-feature rainfall maxima keyed by actual feature ID."""
+    zones = open_vector(input_zone_polygon)
+    layer = zones.GetLayer()
+    reference = layer_reference(layer)
+    raster = gdal.Open(str(input_value_raster))
+    if raster is None:
+        raise FileNotFoundError(input_value_raster)
+    result = {
+        feature.GetFID(): _zonal_max(feature.GetGeometryRef(), reference, raster)
+        for feature in layer
+    }
+    if not result:
+        raise ValueError(f"No rainfall zones in {input_zone_polygon}")
+    return result
 
-def main(input_zone_polygon, input_value_raster):
+
+def main(input_zone_polygon: str, input_value_raster: str) -> dict:
+    """Return rainfall zonal statistics."""
     return loop_zonal_stats(input_zone_polygon, input_value_raster)
 
 
-def getAMAX(AMAX_folder, disolved_catchment_UTM):
-    filelist = [f for f in glob.glob(glob.escape(AMAX_folder) + "/*.tif") if ".tif" in f]
-    AMAX_List = []
-    for t in filelist:
-        AMAX_List.append(main(disolved_catchment_UTM, t)[0])
-
-    return AMAX_List
-
-
-z=1
+def getAMAX(AMAX_folder: str, disolved_catchment_UTM: str) -> list[float]:
+    """Read all supplied annual TIFFs in deterministic year/name order."""
+    files = sorted(Path(AMAX_folder).glob("*.tif"))
+    if len(files) < 2:
+        raise ValueError(f"At least two annual rainfall grids are required: {AMAX_folder}")
+    logging.info("Reading %s AMAX rasters", len(files))
+    return [max(main(disolved_catchment_UTM, str(path)).values()) for path in files]

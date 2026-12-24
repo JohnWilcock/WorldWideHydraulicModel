@@ -1,47 +1,54 @@
-from osgeo import gdal, ogr
-import os
+"""Clip and reproject model rasters while preserving valid zeros and classes."""
+
 import math
-import logging as logger
+from pathlib import Path
 
-def clipRasters(inputRasterList,wDir,first_catchment_fn, out_srid):
-    #set model directory
-    mDir = os.path.join(wDir,"Model", "model", "shp")
+from osgeo import gdal, ogr, osr
 
-    # Check whether the specified path exists or not
-    if not os.path.exists(mDir):
-        # Create a new directory because it does not exist
-        os.makedirs(mDir)
+from WWM_GIS import read_geometry, spatial_reference, transform_geometry
 
-    outfns = []
-    outfnsASCII = []
-    for x in inputRasterList:
-        filename = os.path.splitext(os.path.basename(x))[0]
-        logger.info("Creating raster " + filename)
-        newFilename = os.path.splitext(os.path.basename(x))[0] + "clipped.tif"
-        newFilenameASCII = os.path.splitext(os.path.basename(x))[0] + "clipped.asc"
-        newFile = os.path.join(mDir, newFilename)
-        newFileASCII = os.path.join(mDir, newFilenameASCII)
-        outfns.append(newFile)
-        outfnsASCII.append(newFileASCII)
 
-        #get cell size in order to force this and prevent asciis with dx/dy
-        raster = gdal.Open(x)
-        gt = raster.GetGeoTransform()
-        pX = gt[1]
-        pY = -gt[5]
-        #convert to metres using haversine formula assuming input is always in degrees (wgs84)
-        # or use simple: Multiply the degrees of separation of longitude and latitude by 111,139
-        pX = pX * 111139
-        pY = pY * 111139
-
-        #remember coord transform ! gdal.Warp(output_raster,input_raster,dstSRS='EPSG:4326')
-        Output = gdal.Warp(newFile, x, cutlineDSName=first_catchment_fn, cropToCutline=True, dstNodata = 0, dstSRS= 'EPSG:'+ str(out_srid),  xRes=pX, yRes=pY)
-        Output = None
-
-        #convert to asc
-        ds = gdal.Open(outfns[len(outfns)-1])
-        ds = gdal.Translate(outfnsASCII[len(outfns)-1], ds)
-        ds = None
-
-    return outfnsASCII
-
+def clipRasters(inputRasterList: list, wDir: str, first_catchment_fn: str, out_srid: int) -> list[str]:
+    """Project native pixel vectors locally, with square nearest-neighbour cells."""
+    directory = Path(wDir).joinpath("Model", "model", "shp")
+    directory.mkdir(parents=True, exist_ok=True)
+    target_reference = spatial_reference(out_srid)
+    target = target_reference.ExportToWkt()
+    zone, zone_reference = read_geometry(first_catchment_fn)
+    outputs = []
+    for path in inputRasterList:
+        source = gdal.Open(str(path))
+        if source is None:
+            raise FileNotFoundError(path)
+        source_reference = osr.SpatialReference()
+        source_reference.ImportFromWkt(source.GetProjection())
+        centre = transform_geometry(zone.Centroid(), zone_reference, source_reference)
+        transform = source.GetGeoTransform()
+        pixels = []
+        for dx, dy in ((0, 0), (transform[1], transform[4]), (transform[2], transform[5])):
+            point = ogr.Geometry(ogr.wkbPoint)
+            point.AddPoint_2D(centre.GetX() + dx, centre.GetY() + dy)
+            pixels.append(transform_geometry(point, source_reference, target_reference))
+        resolution = max(pixels[0].Distance(pixels[1]), pixels[0].Distance(pixels[2]))
+        if not math.isfinite(resolution) or resolution <= 0:
+            raise ValueError(f"Cannot determine local projected pixel resolution: {path}")
+        nodata = source.GetRasterBand(1).GetNoDataValue()
+        if nodata is None:
+            nodata = -9999
+        tif = directory.joinpath(Path(path).stem + "clipped.tif")
+        asc = tif.with_suffix(".asc")
+        warped = gdal.Warp(
+            str(tif), source, cutlineDSName=str(first_catchment_fn),
+            cropToCutline=True, dstSRS=target, dstNodata=nodata,
+            xRes=resolution, yRes=resolution, targetAlignedPixels=True,
+            resampleAlg="near",
+        )
+        if warped is None:
+            raise RuntimeError(f"Failed to clip raster: {path}")
+        translated = gdal.Translate(str(asc), warped, format="AAIGrid")
+        if translated is None:
+            raise RuntimeError(f"Failed to write ASCII grid: {asc}")
+        translated = None
+        warped = None
+        outputs.append(str(asc))
+    return outputs
